@@ -5,8 +5,9 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 Test automation platform built around a payments service with a
-**dynamic-cart** flow: funds are authorized with a buffer at checkout and the
-actual amount is captured after the order is picked.
+**dynamic-cart** flow: funds are authorized with a buffer at checkout, the
+actual amount is captured after the order is picked, and items can be
+refunded afterwards.
 
 The service is a deliberately small but realistic system under test. The
 focus of the repository is the test framework, the CI pipeline and the
@@ -20,12 +21,13 @@ every request and response attached to every test, published from `main`.
 | | |
 |---|---|
 | **Service** | Java 21, Spring Boot 3, PostgreSQL 16, Flyway, Actuator |
+| **Operations** | authorize, read, capture, cancel, partial and full refunds |
 | **API tests** | RestAssured, JUnit 5, AssertJ — black-box, over HTTP |
 | **Reporting** | Allure, published to GitHub Pages |
 | **Infrastructure** | Docker, Docker Compose, Make |
 | **CI** | GitHub Actions on every push and pull request |
-| **Tests** | 29 automated API tests, traced to a test-case catalog |
-| **Docs** | API contract, 18 architecture decision records |
+| **Tests** | 78 automated API tests, traced to a test-case catalog |
+| **Docs** | API contract, 19 architecture decision records |
 
 ## Quick start
 
@@ -39,6 +41,28 @@ make down     # stop everything (data is kept)
 
 Run `make` with no arguments to list all targets. The CI pipeline runs
 exactly the same `make test`.
+
+## Payment lifecycle
+
+```
+                capture                refund (part)              refund (rest)
+AUTHORIZED ────────────▶ CAPTURED ─────────────────▶ PARTIALLY ─────────────────▶ REFUNDED
+    │                       │                        REFUNDED ◀─┐                    ▲
+    │                       │                            │      │ refund (part)      │
+    │                       │                            └──────┘                    │
+    │                       └──────────────────── refund (all) ─────────────────────┘
+    │
+    ├── cancel ──▶ CANCELLED
+    └── hold expiry ──▶ EXPIRED
+```
+
+- Amounts are integers in minor units. One capture closes the
+  authorization; refunds can be repeated until the captured amount is
+  exhausted.
+- Every other operation/status combination is rejected with
+  `409 invalid_state`. When several rules are violated, the order of checks
+  is fixed: expiry, then state, then amount.
+- Full rules: [API contract](docs/api-contract.md).
 
 ## Architecture
 
@@ -63,12 +87,13 @@ exactly the same `make test`.
   reports readiness through `/actuator/health`, which includes the database.
 - The same tests run against any environment. Only the base URL changes.
 
-## Defects found by the tests
+## Defects found
 
 | Defect | How it was found | Fix |
 |---|---|---|
 | A blank `Idempotency-Key` header was accepted and created a payment | Automated test AUTH-34, written from the contract, failed with `201` instead of `400` | Blank keys rejected the same way as absent ones |
 | `GET` returned a different `createdAt` than `POST` for the same payment | Test GET-01 failed **only on the Linux CI runner**: the JVM clock there has nanosecond resolution, PostgreSQL stores microseconds | Service clock ticks in microseconds — [ADR-0015](docs/adr/0015-microsecond-timestamps.md) |
+| A failed capture of an expired hold returned the correct `409`, but the expiry itself was rolled back with the transaction | Manual check of the database after the request; through the API it was visible only in `updatedAt`, set by a later read | Business-rule rejections no longer roll back the expiry — [ADR-0019](docs/adr/0019-capture-commits-expiry.md) |
 | Validation messages came back in Russian or English depending on server locale and the client's `Accept-Language` | Manual verification before automation | Messages are fixed strings keyed by error code — [ADR-0013](docs/adr/0013-error-response-model.md) |
 | `"amount": 12.5`, `"amount": "100"`, `"currency": 0` were silently accepted and reinterpreted | Manual verification of framework defaults | Strict JSON typing — [ADR-0014](docs/adr/0014-strict-json-input.md) |
 | Every malformed client request wrote a full stack trace to the service log, burying real failures | Reviewing container logs after a test run | Client errors (4xx) log one line; only server errors (5xx) log stack traces |
@@ -102,6 +127,9 @@ shape the most code:
 - **Strict input, tolerant reader** — the service rejects anything outside
   the declared JSON types; the tests ignore unknown response fields but fail
   on missing ones. [ADR-0014](docs/adr/0014-strict-json-input.md)
+- **Checks before changes** — every operation validates all rules before
+  changing state, so a rejection leaves no trace except a due expiry.
+  [ADR-0019](docs/adr/0019-capture-commits-expiry.md)
 - **Multi-stage image, non-root runtime** — the image builds with Docker
   alone and runs on both arm64 and amd64.
   [ADR-0016](docs/adr/0016-container-images.md)
@@ -109,15 +137,37 @@ shape the most code:
   construction; the cost in pipeline time is measured and accepted.
   [ADR-0018](docs/adr/0018-ci-runs-make-test.md)
 
+## Test framework
+
+The framework lives in `tests-java/src/main/java`, the tests in
+`src/test/java`. Each layer has one job:
+
+| Layer | Responsibility | Rule |
+|---|---|---|
+| `PaymentsClient` | API operations, named as in the contract | Never asserts — negative tests need the raw response |
+| `PaymentSteps` | Preconditions: a payment that is authorized, captured, cancelled, refunded | Always asserts success — a broken setup fails at the step, not later |
+| Models | Requests and responses written from the contract | Loose types in requests, strict types in responses |
+| `PaymentData` | Valid test data | Unique where stored, fixed everywhere else |
+| `ApiAssertions`, `PaymentAssertions` | Error envelope, field errors, "payment unchanged" | Checks are reused, never copied between tests |
+
+The operation under test is always called directly in the test body;
+steps are only used for what the test takes as given.
+
 ## Test design
 
 - Every automated test carries the ID of a case from the
   [test-case catalog](docs/test-cases/payments-api.md), which in turn
   references the [API contract](docs/api-contract.md). The IDs appear in
   the Allure report.
+- Every operation is tested in every payment state: all 15
+  operation/status combinations are covered.
+- Every rejected operation is checked to leave no trace: the payment is
+  read back and compared field by field, including `updatedAt`.
+- Boundaries are tested in pairs on both sides, including boundaries that
+  move: the refundable remainder after each partial refund.
 - Negative tests are built from a known-valid request with exactly one
-  field broken, and assert the **specific** field error — not just the
-  status code — so a test cannot pass for the wrong reason.
+  field broken, and assert the **specific** error — not just the status
+  code — so a test cannot pass for the wrong reason.
 - Test data is unique where it is stored (order references) and fixed
   everywhere else, so failures are reproducible. Tests do not rely on a
   clean database.
@@ -132,14 +182,22 @@ final decisions. AI output was treated as a hypothesis, not as an answer:
   automated tests, then CI on Linux.
 - Decisions are recorded in ADRs together with the rejected alternatives,
   so the reasoning can be checked regardless of who proposed it.
+- Every new test was deliberately broken once to confirm it can fail.
 - Several AI suggestions turned out to be wrong and were caught by that
   verification:
   - a Jackson setting assumed to block all type coercion did not cover text
-    fields — caught by test case AUTH-24
+    fields — I flagged the response to `"orderReference": 123`, which
+    became test case AUTH-24
     ([ADR-0014](docs/adr/0014-strict-json-input.md));
   - an exception handler matched a subclass of the exception actually
-    thrown, so out-of-range amounts got the wrong error code — caught by
-    test case AUTH-22;
+    thrown, so out-of-range amounts got the wrong error code — I flagged
+    the `400` that should have been a `422`, which became AUTH-22;
+  - the CI wait loop had no timeout on individual requests, so one hung
+    request could stall the pipeline — found when I questioned how `curl`
+    handles timeouts;
+  - the contract's error table and its rule on the order of checks gave
+    different answers for a refund of a fully refunded payment — found
+    while designing the refund tests, and clarified in the contract;
   - a global RestAssured setting took effect too late for the first request
     of a test run — found in code review and moved onto the request
     specification;
@@ -164,8 +222,8 @@ mvn -pl tests-java allure:serve    # open the report in a browser
 ```
 ├── sut/                 payments service (system under test) + Dockerfile
 ├── tests-java/
-│   ├── src/main/java    test framework: config, API client, models, data, assertions
-│   └── src/test/java    test classes
+│   ├── src/main/java    test framework: config, client, steps, models, data, assertions
+│   └── src/test/java    test classes, one per operation
 ├── docs/
 │   ├── api-contract.md  API contract
 │   ├── adr/             architecture decision records
@@ -177,11 +235,15 @@ mvn -pl tests-java allure:serve    # open the report in a browser
 
 ## Roadmap
 
-- [x] Payments service: authorize, read, lazy expiry, error model
+- [x] Authorize and read, lazy expiry, error model
 - [x] Java API test framework and CI pipeline
 - [x] Single-command run in Docker (service + database + tests)
 - [x] Allure report published from CI
-- [ ] Capture, refund and cancel operations with their test suites
+- [x] Capture, cancel and refund with their test suites
+- [ ] Concurrent refunds: reproduce a lost update, fix with optimistic locking
+- [ ] Idempotent replay: the same key never charges or refunds twice
+- [ ] Controllable time in tests for expiry boundary cases
+- [ ] Small load-testing module (k6)
 - [ ] Canary build: a deliberately broken service the suite must catch
 - [ ] UI layer: Selenium (Java) and Playwright (TypeScript)
 
